@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://huggingface.co https://*.huggingface.co https://*.hf.co; img-src 'self' data:; style-src 'self'; media-src 'self' blob: mediastream:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Anteckna">
+<meta name="theme-color" content="#0f3d3e">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+<title>Anteckna lokalt</title>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Anteckna lokalt</h1>
+    <p class="badge" id="privacyBadge">Ljud och text stannar i telefonen</p>
+  </header>
+
+  <section class="card" id="setupCard">
+    <div class="readyRow"><span id="readyText"></span><button id="switchBtn" class="small">Byt modell</button></div>
+    <div class="setupBody">
+    <h2>Ladda taligenkänningen</h2>
+    <p class="muted">Modellen laddas ner en gång och sparas i webbläsarens cache. Det är bara modellen som sparas, aldrig ljud eller text.</p>
+    <label class="field">
+      <span>Modell</span>
+      <select id="modelSelect">
+        <option value="small" selected>Noggrann, ca 300 MB (bäst)</option>
+        <option value="base">Snabb, ca 210 MB (äldre iPhone)</option>
+      </select>
+    </label>
+    <button id="loadBtn" class="primary">Ladda modell</button>
+    <div class="progress" id="progressWrap" hidden><div class="bar" id="progressBar"></div></div>
+    </div>
+    <p class="status" id="loadStatus"></p>
+  </section>
+
+  <section class="card" id="recCard">
+    <h2>Spela in</h2>
+    <div class="recRow">
+      <button id="recBtn" class="rec" disabled aria-label="Starta inspelning"><span class="dot"></span><span id="recLabel">Spela in</span></button>
+      <div class="recInfo">
+        <div class="timer" id="timer">00:00</div>
+        <div class="meter"><div id="meterBar"></div></div>
+        <div class="status small" id="queueStatus" role="status" aria-live="polite">Ladda modellen först</div>
+      </div>
+    </div>
+    <p class="hint">Håll skärmen tänd och stanna i appen under inspelningen. iPhone stänger av mikrofonen om skärmen låses eller om du byter app.</p>
+  </section>
+
+  <section class="card">
+    <div class="rowBetween">
+      <h2>Text</h2>
+      <span class="rowEnd"><span class="small muted" id="wordCount">0 ord</span><button id="sizeBtn" class="small" aria-label="Ändra textstorlek">Aa</button></span>
+    </div>
+    <textarea id="transcript" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="sentences" placeholder="Texten dyker upp här medan du pratar, ungefär var tjugonde sekund."></textarea>
+    <div class="actions">
+      <button id="copyBtn">Kopiera</button>
+      <button id="wipeBtn" class="danger">Radera allt</button>
+    </div>
+    <p class="hint warn">Utkast. Kontrollera särskilt läkemedel, doser, siffror och ordet "inte" innan något förs in i journalen.</p>
+    <label class="field inline">
+      <span>Radera automatiskt efter</span>
+      <select id="autoWipe">
+        <option value="15">15 min utan aktivitet</option>
+        <option value="30">30 min utan aktivitet</option>
+        <option value="60" selected>60 min utan aktivitet</option>
+        <option value="120">120 min utan aktivitet</option>
+      </select>
+    </label>
+    <p class="small muted" id="wipeInfo"></p>
+  </section>
+
+  <section class="card info">
+    <h2>Så hanteras data</h2>
+    <p>Ljudet ligger bara i telefonens arbetsminne tills det har gjorts om till text, sedan skrivs det över. Texten finns bara på den här sidan. Inget sparas på telefonen, inget skickas till någon server, och allt försvinner när du trycker Radera allt, när tiden för automatisk radering går ut eller när du stänger sidan. Undantaget är Kopiera: då ligger texten i telefonens urklipp tills du trycker Radera allt eller kopierar något annat.</p>
+    <p>Sidan har en säkerhetsspärr som bara låter den kontakta huggingface.co, för att hämta modellfilerna. Alla andra servrar är blockerade.</p>
+    <p>Texten är ett utkast från en AI-modell och kan innehålla fel, särskilt i namn, läkemedel och siffror. Kontrollera alltid mot det som sades innan något förs in i journalen.</p>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
