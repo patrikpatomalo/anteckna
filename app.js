@@ -76,6 +76,7 @@ function onWorkerMessage(e) {
         ? '' : 'Telefonen saknar grafikstöd för modellen, så texten kan komma med fördröjning.');
       ui.readyText.textContent = `Taligenkänningen är redo (${ui.modelSelect.value === 'small' ? 'Noggrann' : 'Snabb'})`;
       ui.setupCard.classList.add('ready');
+      keepOnlyModel(ui.modelSelect.value);
       ui.loadBtn.textContent = 'Modellen är laddad';
       ui.loadBtn.disabled = true;
       ui.modelSelect.disabled = true;
@@ -485,20 +486,41 @@ window.addEventListener('pagehide', () => {
 if (!window.isSecureContext) {
   setStatus(ui.loadStatus, 'Sidan måste öppnas via en https-adress för att mikrofonen ska fungera.', true);
 } else {
-  autoLoadIfCached();
+  prepareModel();
 }
 
-// Om exakt en av modellerna redan finns nedladdad laddas den direkt, så att appen är redo
-// utan knapptryck. Läser bara modellcachen, skapar inget och sparar inget.
-async function autoLoadIfCached() {
+// Finns modellen redan i telefonen laddas den direkt, utan knapptryck och utan ny nedladdning.
+// Annars föreslås den modell som telefonen klarar. Läser bara modellcachen.
+async function prepareModel() {
   try {
-    if (!('caches' in window) || !(await caches.has('transformers-cache'))) return;
-    const cache = await caches.open('transformers-cache');
-    const urls = (await cache.keys()).map((r) => r.url);
-    const has = (name) => urls.some((u) => u.includes(name) && u.includes('decoder_model_merged'));
-    const base = has('kb-whisper-base'), small = has('kb-whisper-small');
-    if (base === small) return; // ingen eller båda: låt användaren välja
-    ui.modelSelect.value = base ? 'base' : 'small';
-    ui.loadBtn.click();
+    if ('caches' in window && await caches.has('transformers-cache')) {
+      const cache = await caches.open('transformers-cache');
+      const urls = (await cache.keys()).map((r) => r.url);
+      const has = (name) => urls.some((u) => u.includes(name) && u.includes('decoder_model_merged'));
+      const base = has('kb-whisper-base'), small = has('kb-whisper-small');
+      if (base !== small) {
+        ui.modelSelect.value = base ? 'base' : 'small';
+        ui.loadBtn.click();
+        return;
+      }
+    }
   } catch { /* cachen är inte tillgänglig, användaren laddar manuellt */ }
+  let gpu = null;
+  try { gpu = navigator.gpu ? await navigator.gpu.requestAdapter() : null; } catch {}
+  if (!gpu && !modelReady && !ui.loadBtn.disabled) {
+    ui.modelSelect.value = 'base';
+    setStatus(ui.loadStatus, 'Den här telefonen saknar grafikstöd för modellen (kommer med iOS 26). Därför är Snabb förvald. Det fungerar, men texten kommer långsammare.');
+  }
+}
+
+// Behåll bara modellen som används, så att den laddas automatiskt nästa gång och inte tar dubbel
+// plats. Ber också webbläsaren att inte rensa den. Rör bara modellfiler.
+async function keepOnlyModel(size) {
+  try {
+    if (navigator.storage && navigator.storage.persist) await navigator.storage.persist();
+    if (!(await caches.has('transformers-cache'))) return;
+    const cache = await caches.open('transformers-cache');
+    const other = size === 'small' ? 'kb-whisper-base' : 'kb-whisper-small';
+    for (const r of await cache.keys()) if (r.url.includes(other)) await cache.delete(r);
+  } catch { /* gör inget, modellen fungerar ändå */ }
 }
