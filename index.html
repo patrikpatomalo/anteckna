@@ -30,7 +30,8 @@
     <label class="field">
       <span>Modell</span>
       <select id="modelSelect">
-        <option value="small" selected>Noggrann, ca 300 MB (bäst)</option>
+        <option value="medium">Bäst, ca 550 MB (ny iPhone)</option>
+        <option value="small" selected>Noggrann, ca 210 MB</option>
         <option value="base">Snabb, ca 210 MB (äldre iPhone)</option>
       </select>
     </label>
@@ -50,7 +51,7 @@
         <div class="status small" id="queueStatus" role="status" aria-live="polite">Ladda modellen först</div>
       </div>
     </div>
-    <p class="hint">Håll skärmen tänd och stanna i appen under inspelningen. iPhone stänger av mikrofonen om skärmen låses eller om du byter app.</p>
+    <p class="hint">Lägg telefonen så nära den som pratar som möjligt. Håll skärmen tänd och stanna i appen under inspelningen. iPhone stänger av mikrofonen om skärmen låses eller om du byter app.</p>
   </section>
 
   <section class="card">
@@ -58,12 +59,13 @@
       <h2>Text</h2>
       <span class="rowEnd"><span class="small muted" id="wordCount">0 ord</span><button id="sizeBtn" class="small" aria-label="Ändra textstorlek">Aa</button></span>
     </div>
-    <textarea id="transcript" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="sentences" placeholder="Texten dyker upp här medan du pratar, ungefär var tjugonde sekund."></textarea>
+    <p id="live" aria-hidden="true" hidden></p>
+    <textarea id="transcript" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="sentences" placeholder="Texten dyker upp här medan du pratar."></textarea>
     <div class="actions">
       <button id="copyBtn">Kopiera</button>
       <button id="wipeBtn" class="danger">Radera allt</button>
     </div>
-    <p class="hint warn">Utkast. Kontrollera särskilt läkemedel, doser, siffror och ordet "inte" innan något förs in i journalen.</p>
+    <p class="hint warn">Utkast. (?) betyder att appen var osäker på ordet, men fel kan finnas även utan märkning. Kontrollera särskilt läkemedel, doser, siffror och ordet "inte" innan något förs in i journalen.</p>
     <label class="field inline">
       <span>Radera automatiskt efter</span>
       <select id="autoWipe">

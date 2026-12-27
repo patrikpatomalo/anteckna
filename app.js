@@ -16,6 +16,7 @@ const ui = {
   transcript: $('transcript'), copyBtn: $('copyBtn'), wipeBtn: $('wipeBtn'), autoWipe: $('autoWipe'),
   wipeInfo: $('wipeInfo'), wordCount: $('wordCount'),
   setupCard: $('setupCard'), readyText: $('readyText'), switchBtn: $('switchBtn'), sizeBtn: $('sizeBtn'),
+  live: $('live'),
 };
 
 let worker = null;
@@ -26,6 +27,11 @@ let pendingChunks = 0;
 let note = '', noteErr = false;   // besked som ska stå kvar tills nästa inspelning
 let micWarning = '';               // visas så länge mikrofonen är avbruten
 let copied = false;
+let gpu = { ok: false, f16: false }, loading = null;   // vad telefonen klarar, och vad som laddas just nu
+// Förhandstext: samma ljud tolkas i förväg medan man pratar och ersätts sedan av den slutliga texten.
+let previewOn = false, previewBusy = false, previewAt = 0, previewMs = 0;
+let recent = [];                   // andel osäkra ord i de senaste bitarna
+const NAMES = { base: 'Snabb', small: 'Noggrann', medium: 'Bäst' };
 
 // Ljudtillstånd
 let stream = null, ctx = null, srcNode = null, procNode = null, muteNode = null;
@@ -67,15 +73,19 @@ function onWorkerMessage(e) {
       break;
     }
     case 'status':
+      if (loading) loadMarker(true, loading.size);
       setStatus(ui.loadStatus, m.text);
       break;
     case 'ready':
       modelReady = true;
+      loading = null;
+      previewOn = m.device === 'webgpu';
+      previewBusy = false; previewMs = 0;
       ui.progressWrap.hidden = true;
-      setStatus(ui.loadStatus, m.device === 'webgpu'
-        ? '' : 'Telefonen saknar grafikstöd för modellen, så texten kan komma med fördröjning.');
-      ui.readyText.textContent = `Taligenkänningen är redo (${ui.modelSelect.value === 'small' ? 'Noggrann' : 'Snabb'})`;
+      setStatus(ui.loadStatus, '');
+      ui.readyText.textContent = `Taligenkänningen är redo (${NAMES[ui.modelSelect.value]})`;
       ui.setupCard.classList.add('ready');
+      loadMarker(false);
       keepOnlyModel(ui.modelSelect.value);
       ui.loadBtn.textContent = 'Modellen är laddad';
       ui.loadBtn.disabled = true;
@@ -84,20 +94,21 @@ function onWorkerMessage(e) {
       updateQueueStatus();
       break;
     case 'error':
-      setStatus(ui.loadStatus, /locate file|fetch|network|load failed/i.test(m.text)
-        ? 'Kunde inte hämta modellen. Kontrollera att telefonen har internet (helst wifi) för första nedladdningen och försök igen.'
-        : m.text + ' Försök igen, eller välj Snabb.', true);
-      ui.loadBtn.disabled = false;
-      ui.modelSelect.disabled = false;
-      ui.loadBtn.textContent = 'Försök igen';
+      loadFailed(m);
       break;
-    case 'queue':
-      updateQueueStatus();
+    case 'preview': {
+      previewBusy = false;
+      previewMs = m.ms || 0;
+      const [ep, sq] = String(m.id).split('-');
+      if ((recording || pendingChunks > 0) && Number(ep) === epoch && Number(sq) === seq - (pendingChunks > 0 ? 1 : 0)) setLive(m.text);
       break;
+    }
     case 'result': {
       const [ep] = String(m.id).split('-');
       if (Number(ep) !== epoch) return; // resultat från före en radering ignoreras
       pendingChunks = Math.max(0, pendingChunks - 1);
+      setLive('');
+      if (m.words) { recent.push([m.words, m.unsure]); recent = recent.slice(-3); }
       if (m.failed) appendText(`[ljudet vid ${clock(m.start)} kunde inte tolkas]`);
       else if (m.text) appendText(m.text);
       updateQueueStatus();
@@ -111,47 +122,79 @@ ui.loadBtn.addEventListener('click', () => {
     setStatus(ui.loadStatus, 'Sidan måste öppnas via en https-adress för att mikrofonen ska fungera.', true);
     return;
   }
-  if (!worker) {
-    worker = createWorker();
-    worker.onmessage = onWorkerMessage;
-    worker.onerror = () => {
-      if (modelReady) {
-        // Kraschade under användning, oftast slut på minne. Texten ligger kvar på sidan.
-        const wasRecording = recording;
-        if (recording) stopRecording();
-        if (pendingChunks > 0) appendText('[här saknas ljud, taligenkänningen stannade]');
-        ui.setupCard.classList.remove('ready');
-        modelReady = false;
-        pendingChunks = 0;
-        try { worker.terminate(); } catch {}
-        worker = null;
-        ui.recBtn.disabled = true;
-        ui.loadBtn.disabled = false;
-        ui.modelSelect.disabled = false;
-        ui.loadBtn.textContent = 'Ladda om modellen';
-        setStatus(ui.loadStatus, 'Taligenkänningen stannade, troligen för att telefonen fick slut på minne. Texten finns kvar. Ladda om modellen, eller välj Snabb om du använde Noggrann.', true);
-        setStatus(ui.queueStatus, wasRecording ? 'Inspelningen stoppades. Det senaste ljudet kom inte med.' : 'Ladda om modellen för att fortsätta.', true);
-      } else {
-        try { worker.terminate(); } catch {}
-        worker = null;
-        setStatus(ui.loadStatus, 'Bakgrundsprocessen kunde inte starta. Uppdatera iOS till version 26 eller senare och försök igen.', true);
-        ui.loadBtn.disabled = false;
-        ui.modelSelect.disabled = false;
-        ui.loadBtn.textContent = 'Försök igen';
-      }
-    };
-  }
+  startLoad(ui.modelSelect.value, gpu.ok ? 'webgpu' : 'wasm');
+});
+
+async function startLoad(size, device) {
   ui.loadBtn.disabled = true;
   ui.modelSelect.disabled = true;
+  ui.progressBar.style.width = '0%';
   ui.progressWrap.hidden = false;
   setStatus(ui.loadStatus, 'Startar...');
-  worker.postMessage({ type: 'load', size: ui.modelSelect.value });
-});
+  dropWorker();
+  loading = { size, device };
+  const decoder = await decoderFor(size);
+  await loadMarker(true, size);
+  worker = createWorker();
+  worker.onmessage = onWorkerMessage;
+  worker.onerror = onWorkerCrash;
+  worker.postMessage({ type: 'load', size, device, decoder });
+}
+
+function dropWorker() {
+  if (worker) { worker.onmessage = worker.onerror = null; worker.terminate(); }
+  worker = null;
+  previewBusy = false;
+  setLive('');
+}
+
+function resetLoadUi(label) {
+  ui.setupCard.classList.remove('ready');
+  ui.progressWrap.hidden = true;
+  ui.loadBtn.disabled = false;
+  ui.modelSelect.disabled = false;
+  ui.loadBtn.textContent = label;
+}
+
+function loadFailed(m) {
+  const was = loading;
+  loading = null;
+  dropWorker();
+  loadMarker(false);
+  if (/locate file|fetch|network|load failed/i.test(m.text)) {
+    resetLoadUi('Försök igen');
+    setStatus(ui.loadStatus, 'Kunde inte hämta modellen. Kontrollera att telefonen har internet (helst wifi) för första nedladdningen och försök igen.', true);
+  } else if (was && was.size !== 'base') {
+    const next = was.size === 'medium' ? 'small' : 'base';
+    ui.modelSelect.value = next;
+    resetLoadUi('Ladda modell');
+    setStatus(ui.loadStatus, `Telefonen klarade inte ${NAMES[was.size]}. ${NAMES[next]} är vald i stället, tryck Ladda modell.`, true);
+  } else if (was && was.device === 'webgpu') {
+    startLoad('base', 'wasm');
+  } else {
+    resetLoadUi('Försök igen');
+    setStatus(ui.loadStatus, 'Kunde inte starta modellen. Uppdatera iOS till version 26 eller senare och försök igen.', true);
+  }
+}
+
+function onWorkerCrash() {
+  if (!modelReady) { loadFailed({ text: 'crash' }); return; }
+  // Kraschade under användning, oftast slut på minne. Texten ligger kvar på sidan.
+  const wasRecording = recording;
+  if (recording) stopRecording();
+  if (pendingChunks > 0) appendText('[här saknas ljud, taligenkänningen stannade]');
+  modelReady = false;
+  pendingChunks = 0;
+  dropWorker();
+  ui.recBtn.disabled = true;
+  resetLoadUi('Ladda om modellen');
+  setStatus(ui.loadStatus, 'Taligenkänningen stannade, troligen för att telefonen fick slut på minne. Texten finns kvar. Ladda om modellen, eller välj en mindre.', true);
+  setStatus(ui.queueStatus, wasRecording ? 'Inspelningen stoppades. Det senaste ljudet kom inte med.' : 'Ladda om modellen för att fortsätta.', true);
+}
 
 ui.switchBtn.addEventListener('click', () => {
   if (recording || starting || pendingChunks > 0) return;
-  if (worker) worker.terminate();
-  worker = null;
+  dropWorker();
   modelReady = false;
   ui.setupCard.classList.remove('ready');
   ui.recBtn.disabled = true;
@@ -201,7 +244,7 @@ function hasSpeech(chunk) {
   if (!frames.length) return true;
   frames.sort((a, b) => a - b);
   const peak = frames[frames.length - 1], floor = frames[Math.floor(frames.length * 0.2)];
-  if (peak < 0.002) return false;                       // i praktiken helt tyst
+  if (peak < 0.0004) return false;                      // i praktiken helt tyst
   return !(peak < 0.012 && peak < floor * 1.6);         // svagt, jämnt brus
 }
 
@@ -213,7 +256,8 @@ function emitChunk(cut) {
   buf.copyWithin(0, cut, bufLen);
   buf.fill(0, bufLen - cut, bufLen);
   bufLen -= cut;
-  if (chunk.length < SR * 0.3 || !hasSpeech(chunk)) { chunk.fill(0); return; }
+  previewAt = 0;
+  if (chunk.length < SR * 0.3 || !hasSpeech(chunk)) { chunk.fill(0); setLive(''); return; }
   pendingChunks++;
   worker.postMessage({ type: 'chunk', id: `${epoch}-${seq++}`, start, audio: chunk }, [chunk.buffer]);
   updateQueueStatus();
@@ -228,7 +272,25 @@ function onAudio(ev) {
   ui.meterBar.style.width = Math.round(level * 100) + '%';
   resampleInto(input);
   if (bufLen >= MAX_CHUNK_S * SR) emitChunk(findCut());
+  else maybePreview();
   lastActivity = Date.now();
+}
+
+// Skicka en förhandstolkning när modellen är ledig. Pausen anpassas efter hur snabb telefonen är,
+// så att modellen vilar minst halva tiden och den slutliga texten aldrig får vänta länge.
+function maybePreview() {
+  if (!previewOn || previewBusy || pendingChunks > 0 || previewMs > 6000) return;
+  if (bufLen - previewAt < SR * Math.max(2.5, (previewMs / 1000) * 2)) return;
+  if (!hasSpeech(buf.subarray(previewAt, bufLen))) { previewAt = bufLen; return; }
+  previewAt = bufLen;
+  previewBusy = true;
+  const audio = buf.slice(0, bufLen);
+  worker.postMessage({ type: 'chunk', preview: true, id: `${epoch}-${seq}`, audio }, [audio.buffer]);
+}
+
+function setLive(text) {
+  ui.live.textContent = text || '';
+  ui.live.hidden = !text;
 }
 
 async function startRecording() {
@@ -241,7 +303,8 @@ async function startRecording() {
   const resumed = ctx.resume().catch(() => {});
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      // Telefonens samtalsfilter är gjorda för en röst nära mikrofonen och kan dämpa den som sitter längre bort.
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true },
     });
   } catch (err) {
     ctx.close().catch(() => {});
@@ -263,7 +326,14 @@ async function startRecording() {
   muteNode = ctx.createGain();
   muteNode.gain.value = 0;
   procNode.onaudioprocess = onAudio;
-  srcNode.connect(procNode);
+  // Ta bort allt över 7 kHz innan ljudet räknas ner till 16 kHz, annars viks det ner som brus.
+  let tail = srcNode;
+  for (const q of [0.51, 0.6, 0.9, 2.56]) {
+    const f = ctx.createBiquadFilter();
+    f.type = 'lowpass'; f.frequency.value = 7000; f.Q.value = 20 * Math.log10(q);
+    tail.connect(f); tail = f;
+  }
+  tail.connect(procNode);
   procNode.connect(muteNode);
   muteNode.connect(ctx.destination);
   ctx.onstatechange = () => {
@@ -281,6 +351,7 @@ async function startRecording() {
   recording = true;
   recStartedAt = Date.now();
   emittedSamples = 0;
+  previewAt = 0; recent = [];
   document.body.classList.add('recording');
   ui.recBtn.classList.add('on');
   ui.recLabel.textContent = 'Stoppa';
@@ -355,7 +426,8 @@ function updateQueueStatus() {
   } else if (recording) {
     t = pendingChunks > 1 ? `Spelar in. ${pendingChunks} delar väntar på att bli text.`
       : needBreak ? 'Fortsätter i samma text. Är det en ny patient? Stoppa och radera först.'
-      : 'Spelar in. Texten kommer ungefär var tjugonde sekund.';
+      : farAway() ? 'Många osäkra ord. Flytta telefonen närmare den som pratar.'
+      : previewOn ? 'Spelar in.' : 'Spelar in. Texten kommer ungefär var tjugonde sekund.';
   } else if (pendingChunks > 0) {
     t = pendingChunks === 1 ? 'Gör om det sista till text, vänta...' : `Gör om ${pendingChunks} delar till text, vänta...`;
   } else if (note) {
@@ -365,6 +437,12 @@ function updateQueueStatus() {
   }
   ui.switchBtn.disabled = recording || pendingChunks > 0;
   setStatus(ui.queueStatus, t, err);
+}
+
+// Uppmätt: 2 till 5 procent osäkra ord när telefonen ligger nära, 12 till 16 procent i ett ekande rum.
+function farAway() {
+  const w = recent.reduce((a, r) => a + r[0], 0), u = recent.reduce((a, r) => a + r[1], 0);
+  return w >= 25 && u / w > 0.09;
 }
 
 // ---------- Text ----------
@@ -437,6 +515,8 @@ function wipeAll(message) {
   pendingChunks = 0;
   emittedSamples = 0;
   if (worker) worker.postMessage({ type: 'wipe' });
+  setLive('');
+  previewBusy = false; previewAt = 0; recent = [];
   buf.fill(0);
   bufLen = 0;
   ui.transcript.value = '';
@@ -489,28 +569,57 @@ if (!window.isSecureContext) {
   prepareModel();
 }
 
-// Finns modellen redan i telefonen laddas den direkt, utan knapptryck och utan ny nedladdning.
-// Annars föreslås den modell som telefonen klarar. Läser bara modellcachen.
-async function prepareModel() {
+async function modelUrls() {
+  if (!('caches' in window) || !(await caches.has('transformers-cache'))) return [];
+  return (await (await caches.open('transformers-cache')).keys()).map((r) => r.url);
+}
+
+// Välj den mindre filen om telefonen klarar den, men ladda inte ner på nytt om den större redan finns.
+async function decoderFor(size) {
+  if (!gpu.f16) return 'q4';
   try {
-    if ('caches' in window && await caches.has('transformers-cache')) {
-      const cache = await caches.open('transformers-cache');
-      const urls = (await cache.keys()).map((r) => r.url);
-      const has = (name) => urls.some((u) => u.includes(name) && u.includes('decoder_model_merged'));
-      const base = has('kb-whisper-base'), small = has('kb-whisper-small');
-      if (base !== small) {
-        ui.modelSelect.value = base ? 'base' : 'small';
-        ui.loadBtn.click();
-        return;
-      }
-    }
-  } catch { /* cachen är inte tillgänglig, användaren laddar manuellt */ }
-  let gpu = null;
-  try { gpu = navigator.gpu ? await navigator.gpu.requestAdapter() : null; } catch {}
-  if (!gpu && !modelReady && !ui.loadBtn.disabled) {
+    if ((await modelUrls()).some((u) => u.includes(`kb-whisper-${size}`) && u.endsWith('decoder_model_merged_q4.onnx'))) return 'q4';
+  } catch {}
+  return 'q4f16';
+}
+
+// Lappen "laddar" gör att en modell som är för stor för telefonen inte startas om och om igen.
+// Den innehåller bara modellens namn och tas bort när modellen är igång.
+const MARK = new URL('./_laddar', location.href).href;
+async function loadMarker(on, size) {
+  try {
+    if (!(await caches.has('transformers-cache'))) return;
+    const cache = await caches.open('transformers-cache');
+    if (on) await cache.put(MARK, new Response(size)); else await cache.delete(MARK);
+  } catch {}
+}
+
+// Finns modellen redan i telefonen laddas den direkt, utan knapptryck och utan ny nedladdning.
+// Annars föreslås den modell som telefonen klarar.
+async function prepareModel() {
+  ui.loadBtn.disabled = true;
+  try {
+    const adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+    if (adapter) gpu = { ok: true, f16: !!(adapter.features && adapter.features.has('shader-f16')) };
+  } catch {}
+  ui.loadBtn.disabled = false;
+  if (!gpu.ok) {
     ui.modelSelect.value = 'base';
-    setStatus(ui.loadStatus, 'Den här telefonen saknar grafikstöd för modellen (kommer med iOS 26). Därför är Snabb förvald. Det fungerar, men texten kommer långsammare.');
+    for (const o of ui.modelSelect.options) o.disabled = o.value !== 'base';
+    setStatus(ui.loadStatus, 'Den här telefonen saknar grafikstöd för modellen (kommer med iOS 26). Därför går bara Snabb, och texten kommer med fördröjning.');
   }
+  try {
+    const urls = await modelUrls();
+    const have = Object.keys(NAMES).filter((n) => urls.some((u) => u.includes(`kb-whisper-${n}`) && u.includes('decoder_model_merged')));
+    if (have.length !== 1 || (!gpu.ok && have[0] !== 'base')) return;
+    ui.modelSelect.value = have[0];
+    if (urls.includes(MARK)) {
+      await loadMarker(false);
+      setStatus(ui.loadStatus, `${NAMES[have[0]]} blev inte klar förra gången. Tryck Ladda modell för att försöka igen, eller välj en mindre modell.`, true);
+      return;
+    }
+    ui.loadBtn.click();
+  } catch { /* cachen är inte tillgänglig, användaren laddar manuellt */ }
 }
 
 // Behåll bara modellen som används, så att den laddas automatiskt nästa gång och inte tar dubbel
@@ -520,7 +629,8 @@ async function keepOnlyModel(size) {
     if (navigator.storage && navigator.storage.persist) await navigator.storage.persist();
     if (!(await caches.has('transformers-cache'))) return;
     const cache = await caches.open('transformers-cache');
-    const other = size === 'small' ? 'kb-whisper-base' : 'kb-whisper-small';
-    for (const r of await cache.keys()) if (r.url.includes(other)) await cache.delete(r);
+    for (const r of await cache.keys()) {
+      if (r.url.includes('kb-whisper-') && !r.url.includes(`kb-whisper-${size}`)) await cache.delete(r);
+    }
   } catch { /* gör inget, modellen fungerar ändå */ }
 }

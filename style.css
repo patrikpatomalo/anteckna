@@ -103,3 +103,4 @@ button.small { min-height: 44px; padding: 8px 14px; font-size: 14px; }
 body.recording .meter { outline: 2px solid var(--rec); outline-offset: 2px; }
 button.small { white-space: nowrap; }
 textarea { min-height: 190px; height: 30vh; }
+#live { margin: 0 0 10px; padding: 10px 12px; border-left: 3px solid var(--accent); color: var(--muted); background: var(--accent-soft); }
