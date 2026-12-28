@@ -2,6 +2,7 @@
 minnesbehovet, så att modellerna får plats i Safari på iPhone:
 1. Kodare och avkodare startas efter varandra i stället för samtidigt.
 2. Motorn får bara modellens ritning. Vikterna läses direkt ur filen till grafikprocessorn.
+   Gäller inte processorläget (wasm), som inte klarar det.
 Kör: python3 tools/bygg-vendor.py <mapp med node_modules>   (kräver esbuild där)
 """
 import pathlib, subprocess, sys
@@ -23,7 +24,8 @@ s = s[:i] + seg.replace(end, "        result.push([name, session]);\n  }\n  retu
 
 load = "  const load = () => InferenceSession2.create(buffer_or_path, {"
 assert s.count(load) == 1
-s = s.replace(load, """  if (buffer_or_path instanceof Uint8Array && buffer_or_path.length > 4e6 && !session_options.externalData) {
+s = s.replace(load, """  if (buffer_or_path instanceof Uint8Array && buffer_or_path.length > 4e6 && !session_options.externalData
+    && (session_options.executionProviders ?? []).some((p) => (p?.name ?? p) === 'webgpu')) {
     const weights = buffer_or_path;
     buffer_or_path = slimOnnx(weights);
     session_options = { ...session_options, externalData: [{ path: "w", data: weights }] };
