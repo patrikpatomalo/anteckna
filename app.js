@@ -570,11 +570,11 @@ ui.wipeBtn.addEventListener('click', () => {
   wipeAll('Allt är raderat.');
 });
 
-const SIZES = ['16px', '20px', '25px'];
+const SIZES = ['20px', '25px', '30px'];
 let sizeIdx = 0;
 ui.sizeBtn.addEventListener('click', () => {
   sizeIdx = (sizeIdx + 1) % SIZES.length;
-  ui.transcript.style.fontSize = SIZES[sizeIdx];
+  ui.transcript.style.fontSize = ui.live.style.fontSize = SIZES[sizeIdx];
 });
 
 function wipeAll(message) {
@@ -682,7 +682,7 @@ function showTech(text) {
   const pick = (re) => (ua.match(re) || [])[0];
   const parts = [text, pick(/iPhone OS [\d_]+/) || pick(/Android [\d.]+/), pick(/CriOS\/[\d.]+/), pick(/Version\/[\d.]+/),
     `skärm ${screen.width}x${screen.height}@${devicePixelRatio}`, gpu.ok ? `GPU ja${gpu.f16 ? ', f16' : ''}` : 'GPU nej',
-    navigator.standalone ? 'hemskärm' : 'webbläsare', 'version 28 dec C'];
+    navigator.standalone ? 'hemskärm' : 'webbläsare', 'version 28 dec D'];
   ui.tech.textContent = 'Teknisk info: ' + parts.filter(Boolean).join(', ');
   ui.tech.hidden = false;
 }
