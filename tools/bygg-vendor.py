@@ -13,7 +13,7 @@ loop = """  return Object.fromEntries(
     await Promise.all(
       Object.keys(names).map(async (name) => {"""
 a = s.index('async function constructSessions('); i = s.index(loop, a); j = s.index('function replaceTensors(obj)', i)
-seg = s[i:j].replace(loop, "  const result = [];\n  for (const name of Object.keys(names)) {", 1)
+seg = s[i:j].replace(loop, "  const result = [];\n  for (const name of Object.keys(names)) {\n    await globalThis.onModelStep?.(name);", 1)
 end = """        return [name, session];
       })
     )

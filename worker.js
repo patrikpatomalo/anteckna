@@ -121,10 +121,22 @@ async function forget(cache, key) {
 }
 
 // Ett misslyckat försök låser biblioteket, så varje försök görs i en ny worker (sköts av app.js).
-async function load({ size, device, encoder, decoder }) {
+// Skriver ner vilket steg som pågår innan det börjar. Om telefonen stänger sidan för att minnet tar
+// slut kan appen berätta var det hände. Innehåller bara modellens namn och stegets namn.
+const MARK = new URL('./_startar', import.meta.url).href;
+async function step(size, name) {
+  try { await (await caches.open('transformers-cache')).put(MARK, new Response(JSON.stringify({ size, step: name }))); } catch {}
+}
+
+async function load({ size, device, encoder, decoder, downloaded }) {
   try {
     const dtype = { encoder_model: encoder, decoder_model_merged: decoder };
     await download(Object.entries(dtype).map(([name, d]) => url(size, `onnx/${name}${SUFFIX[d]}.onnx`)));
+    // Starta modellen i en ny worker, så att allt minne från nedladdningen är frigjort först.
+    if (!downloaded) { self.postMessage({ type: 'downloaded' }); return; }
+    await step(size, 'förberedelse');
+    const parts = { encoder_model: 'del 1 av 2', decoder_model_merged: 'del 2 av 2' };
+    globalThis.onModelStep = (name) => step(size, parts[name] || name);
     const base = new URL('./vendor/', import.meta.url).href;
     const suffix = device === 'webgpu' ? '.asyncify' : '';
     env.backends.onnx.wasm.wasmPaths = {
@@ -141,6 +153,7 @@ async function load({ size, device, encoder, decoder }) {
     const enc = (t) => processor.tokenizer.encode(t, { add_special_tokens: false });
     initTokens = ['<|startofprev|>', PROMPT, '<|startoftranscript|>', '<|sv|>', '<|transcribe|>', '<|notimestamps|>'].flatMap(enc);
     // Uppvärmning med en full bit, så att minnesbrist visar sig nu och inte under ett besök.
+    await step(size, 'provkörning');
     self.postMessage({ type: 'status', text: 'Förbereder...' });
     const warm = new Float32Array(16000 * 24);
     for (let i = 0; i < warm.length; i++) warm[i] = (Math.random() - 0.5) * 0.02;

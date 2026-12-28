@@ -18,7 +18,7 @@ const ui = {
   transcript: $('transcript'), copyBtn: $('copyBtn'), wipeBtn: $('wipeBtn'), autoWipe: $('autoWipe'),
   wipeInfo: $('wipeInfo'), wordCount: $('wordCount'),
   setupCard: $('setupCard'), readyText: $('readyText'), switchBtn: $('switchBtn'), sizeBtn: $('sizeBtn'),
-  live: $('live'), hints: $('hints'), actions: $('actions'), sizeInfo: $('sizeInfo'), pickModel: $('pickModel'),
+  live: $('live'), tech: $('tech'), hints: $('hints'), actions: $('actions'), sizeInfo: $('sizeInfo'), pickModel: $('pickModel'),
 };
 
 let worker = null;
@@ -76,8 +76,15 @@ function onWorkerMessage(e) {
       setStatus(ui.loadStatus, `Laddar ner: ${pct} % (${Math.round(m.loaded / 1e6)} av ${Math.round(m.total / 1e6)} MB). Håll sidan öppen.`);
       break;
     }
+    case 'downloaded': {
+      const { size, device, files } = loading;
+      dropWorker();
+      setStatus(ui.loadStatus, 'Startar modellen...');
+      ui.progressWrap.hidden = true;
+      runWorker({ size, device, ...files, downloaded: true });
+      break;
+    }
     case 'status':
-      if (loading) loadMarker(true, loading.size);
       ui.progressWrap.hidden = true;
       setStatus(ui.loadStatus, m.text);
       break;
@@ -91,7 +98,7 @@ function onWorkerMessage(e) {
       ui.readyText.textContent = `Modell: ${NAMES[ui.modelSelect.value]}`;
       document.body.classList.add('ready');
       releaseWakeLock();
-      loadMarker(false);
+      clearMarker();
       keepOnlyModel(ui.modelSelect.value);
       ui.loadBtn.disabled = true;
       ui.modelSelect.disabled = true;
@@ -136,14 +143,20 @@ async function startLoad(size, device) {
   ui.progressBar.style.width = '0%';
   ui.progressWrap.hidden = false;
   setStatus(ui.loadStatus, 'Startar...');
+  ui.tech.hidden = true;
   dropWorker();
   loading = { size, device };
   requestWakeLock(); // annars slocknar skärmen och nedladdningen stannar
   const files = await filesFor(size, device);
+  loading.files = files;
+  runWorker({ size, device, ...files });
+}
+
+function runWorker(msg) {
   worker = createWorker();
   worker.onmessage = onWorkerMessage;
   worker.onerror = onWorkerCrash;
-  worker.postMessage({ type: 'load', size, device, ...files });
+  worker.postMessage({ type: 'load', ...msg });
 }
 
 function dropWorker() {
@@ -165,9 +178,10 @@ function resetLoadUi(label) {
 
 function loadFailed(m) {
   const was = loading;
+  showTech(`${was ? NAMES[was.size] + ' ' + was.device : ''}: ${String(m.text).slice(0, 160)}`);
   loading = null;
   dropWorker();
-  loadMarker(false);
+  clearMarker();
   if (/quota/i.test(m.text)) {
     resetLoadUi('Försök igen');
     setStatus(ui.loadStatus, 'Telefonen har för lite ledigt utrymme, eller så är Safari i privat läge. Frigör plats, stäng privat läge och försök igen.', true);
@@ -653,15 +667,24 @@ function showSize() {
 ui.modelSelect.addEventListener('change', showSize);
 
 // Lappen "laddar" gör att en modell som är för stor för telefonen inte startas om och om igen.
-// Den innehåller bara modellens namn och tas bort när modellen är igång.
+// Den skrivs av worker.js, innehåller bara modellens namn och steg, och tas bort när modellen är igång.
 const OLD_MARK = new URL('./_laddar', location.href).href; // från versionen som krävde mycket mer minne
 const MARK = new URL('./_startar', location.href).href;
-async function loadMarker(on, size) {
+async function clearMarker() {
   try {
-    if (!(await caches.has('transformers-cache'))) return;
-    const cache = await caches.open('transformers-cache');
-    if (on) await cache.put(MARK, new Response(size)); else await cache.delete(MARK);
+    if (await caches.has('transformers-cache')) await (await caches.open('transformers-cache')).delete(MARK);
   } catch {}
+}
+
+// Visas bara när något gått fel, så att felet går att hitta från en skärmbild.
+function showTech(text) {
+  const ua = navigator.userAgent;
+  const pick = (re) => (ua.match(re) || [])[0];
+  const parts = [text, pick(/iPhone OS [\d_]+/) || pick(/Android [\d.]+/), pick(/CriOS\/[\d.]+/), pick(/Version\/[\d.]+/),
+    `skärm ${screen.width}x${screen.height}@${devicePixelRatio}`, gpu.ok ? `GPU ja${gpu.f16 ? ', f16' : ''}` : 'GPU nej',
+    navigator.standalone ? 'hemskärm' : 'webbläsare', 'version 28 dec C'];
+  ui.tech.textContent = 'Teknisk info: ' + parts.filter(Boolean).join(', ');
+  ui.tech.hidden = false;
 }
 
 // Finns modellen redan i telefonen laddas den direkt, utan knapptryck och utan ny nedladdning.
@@ -687,8 +710,11 @@ async function prepareModel() {
     if (urls.includes(MARK)) {
       // Sidan dog medan modellen startade, nästan alltid för att minnet tog slut.
       const cache = await caches.open('transformers-cache');
-      const size = await (await cache.match(MARK)).text();
-      await loadMarker(false);
+      const raw = await (await cache.match(MARK)).text();
+      let size = raw, step = '';
+      try { ({ size, step } = JSON.parse(raw)); } catch {}
+      showTech(`${NAMES[size]} stannade vid ${step || 'start'}`);
+      await clearMarker();
       const next = SMALLER[size];
       if (gpu.ok && next) ui.modelSelect.value = next;
       showSize();
