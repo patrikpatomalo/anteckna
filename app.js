@@ -1,3 +1,5 @@
+import { suggest } from './lakemedel.js';
+
 // Anteckna lokalt: inspelning och gränssnitt.
 // Princip: inget skrivs till lagring (localStorage, IndexedDB, cookies), inget skickas iväg,
 // ingen text eller ljud loggas. Allt finns i variabler som nollställs vid radering.
@@ -16,7 +18,7 @@ const ui = {
   transcript: $('transcript'), copyBtn: $('copyBtn'), wipeBtn: $('wipeBtn'), autoWipe: $('autoWipe'),
   wipeInfo: $('wipeInfo'), wordCount: $('wordCount'),
   setupCard: $('setupCard'), readyText: $('readyText'), switchBtn: $('switchBtn'), sizeBtn: $('sizeBtn'),
-  live: $('live'),
+  live: $('live'), hints: $('hints'), actions: $('actions'), sizeInfo: $('sizeInfo'), pickModel: $('pickModel'),
 };
 
 let worker = null;
@@ -32,6 +34,8 @@ let gpu = { ok: false, f16: false }, loading = null;   // vad telefonen klarar, 
 let previewOn = false, previewBusy = false, previewAt = 0, previewMs = 0;
 let recent = [];                   // andel osäkra ord i de senaste bitarna
 const NAMES = { base: 'Snabb', small: 'Noggrann', medium: 'Bäst' };
+const SIZE_MB = { base: 90, small: 210, medium: 550 };
+const SMALLER = { medium: 'small', small: 'base' };
 
 // Ljudtillstånd
 let stream = null, ctx = null, srcNode = null, procNode = null, muteNode = null;
@@ -69,11 +73,12 @@ function onWorkerMessage(e) {
       const pct = Math.min(100, Math.round((m.loaded / m.total) * 100));
       ui.progressWrap.hidden = false;
       ui.progressBar.style.width = pct + '%';
-      setStatus(ui.loadStatus, `Laddar ner modellen: ${pct} % (${Math.round(m.loaded / 1e6)} av ${Math.round(m.total / 1e6)} MB)`);
+      setStatus(ui.loadStatus, `Laddar ner: ${pct} % (${Math.round(m.loaded / 1e6)} av ${Math.round(m.total / 1e6)} MB). Håll sidan öppen.`);
       break;
     }
     case 'status':
       if (loading) loadMarker(true, loading.size);
+      ui.progressWrap.hidden = true;
       setStatus(ui.loadStatus, m.text);
       break;
     case 'ready':
@@ -83,11 +88,11 @@ function onWorkerMessage(e) {
       previewBusy = false; previewMs = 0;
       ui.progressWrap.hidden = true;
       setStatus(ui.loadStatus, '');
-      ui.readyText.textContent = `Taligenkänningen är redo (${NAMES[ui.modelSelect.value]})`;
-      ui.setupCard.classList.add('ready');
+      ui.readyText.textContent = `Modell: ${NAMES[ui.modelSelect.value]}`;
+      document.body.classList.add('ready');
+      releaseWakeLock();
       loadMarker(false);
       keepOnlyModel(ui.modelSelect.value);
-      ui.loadBtn.textContent = 'Modellen är laddad';
       ui.loadBtn.disabled = true;
       ui.modelSelect.disabled = true;
       ui.recBtn.disabled = false;
@@ -133,12 +138,12 @@ async function startLoad(size, device) {
   setStatus(ui.loadStatus, 'Startar...');
   dropWorker();
   loading = { size, device };
-  const decoder = await decoderFor(size);
-  await loadMarker(true, size);
+  requestWakeLock(); // annars slocknar skärmen och nedladdningen stannar
+  const files = await filesFor(size, device);
   worker = createWorker();
   worker.onmessage = onWorkerMessage;
   worker.onerror = onWorkerCrash;
-  worker.postMessage({ type: 'load', size, device, decoder });
+  worker.postMessage({ type: 'load', size, device, ...files });
 }
 
 function dropWorker() {
@@ -149,7 +154,9 @@ function dropWorker() {
 }
 
 function resetLoadUi(label) {
-  ui.setupCard.classList.remove('ready');
+  document.body.classList.remove('ready');
+  releaseWakeLock();
+  showSize();
   ui.progressWrap.hidden = true;
   ui.loadBtn.disabled = false;
   ui.modelSelect.disabled = false;
@@ -161,14 +168,17 @@ function loadFailed(m) {
   loading = null;
   dropWorker();
   loadMarker(false);
-  if (/locate file|fetch|network|load failed/i.test(m.text)) {
+  if (/quota/i.test(m.text)) {
     resetLoadUi('Försök igen');
-    setStatus(ui.loadStatus, 'Kunde inte hämta modellen. Kontrollera att telefonen har internet (helst wifi) för första nedladdningen och försök igen.', true);
+    setStatus(ui.loadStatus, 'Telefonen har för lite ledigt utrymme, eller så är Safari i privat läge. Frigör plats, stäng privat läge och försök igen.', true);
+  } else if (/locate file|fetch|network|load failed/i.test(m.text)) {
+    resetLoadUi('Fortsätt');
+    setStatus(ui.loadStatus, 'Nedladdningen avbröts. Kontrollera att telefonen har internet, helst wifi, och tryck Fortsätt. Det som redan är hämtat finns kvar.', true);
   } else if (was && was.size !== 'base') {
-    const next = was.size === 'medium' ? 'small' : 'base';
+    const next = SMALLER[was.size];
     ui.modelSelect.value = next;
-    resetLoadUi('Ladda modell');
-    setStatus(ui.loadStatus, `Telefonen klarade inte ${NAMES[was.size]}. ${NAMES[next]} är vald i stället, tryck Ladda modell.`, true);
+    resetLoadUi('Kom igång');
+    setStatus(ui.loadStatus, `Telefonen klarade inte ${NAMES[was.size]}. ${NAMES[next]} är vald i stället, tryck Kom igång.`, true);
   } else if (was && was.device === 'webgpu') {
     startLoad('base', 'wasm');
   } else {
@@ -196,13 +206,16 @@ ui.switchBtn.addEventListener('click', () => {
   if (recording || starting || pendingChunks > 0) return;
   dropWorker();
   modelReady = false;
-  ui.setupCard.classList.remove('ready');
+  document.body.classList.remove('ready');
+  ui.pickModel.open = true;
+  showSize();
+  scrollTo(0, 0);
   ui.recBtn.disabled = true;
   ui.loadBtn.disabled = false;
   ui.modelSelect.disabled = false;
-  ui.loadBtn.textContent = 'Ladda modell';
+  ui.loadBtn.textContent = 'Kom igång';
   setStatus(ui.loadStatus, '');
-  setStatus(ui.queueStatus, 'Ladda modellen först');
+  setStatus(ui.queueStatus, 'Tryck Kom igång först');
 });
 
 // ---------- Inspelning ----------
@@ -419,6 +432,7 @@ ui.recBtn.addEventListener('click', () => {
 });
 
 function updateQueueStatus() {
+  showActions();
   if (!modelReady) return;
   let t, err = false;
   if (recording && micWarning) {
@@ -460,14 +474,55 @@ function appendText(text) {
   ta.value += sep + text;
   if (focused) ta.setSelectionRange(selS, selE);
   if (atBottom) ta.scrollTop = ta.scrollHeight;
-  updateWordCount();
+  textChanged();
 }
 
 function updateWordCount() {
   const n = ui.transcript.value.trim() ? ui.transcript.value.trim().split(/\s+/).length : 0;
   ui.wordCount.textContent = `${n} ord`;
 }
-ui.transcript.addEventListener('input', updateWordCount);
+ui.transcript.addEventListener('input', textChanged);
+
+function textChanged() {
+  updateWordCount();
+  showActions();
+  showHints();
+}
+
+// Förslag på felstavade läkemedel. Inget ändras förrän användaren trycker på förslaget.
+const declined = new Set();
+// Knapparna visas så fort det finns något att radera, även ljud som ännu inte blivit text.
+function showActions() {
+  document.body.classList.toggle('hasText', ui.transcript.value.trim().length > 0 || pendingChunks > 0);
+}
+
+function showHints() {
+  const list = suggest(ui.transcript.value).filter((h) => !declined.has(h.found.toLowerCase())).slice(0, 6);
+  ui.hints.replaceChildren();
+  ui.hints.hidden = !list.length;
+  if (!list.length) return;
+  const title = document.createElement('p');
+  title.textContent = 'Menade du läkemedlet? Tryck för att byta.';
+  ui.hints.append(title);
+  for (const h of list) {
+    const row = document.createElement('div');
+    const yes = document.createElement('button'), no = document.createElement('button');
+    yes.textContent = `${h.found} → ${h.name}`;
+    yes.className = 'swap';
+    yes.addEventListener('click', () => { replaceWord(h); });
+    no.textContent = 'Nej';
+    no.setAttribute('aria-label', `Behåll ${h.found}`);
+    no.addEventListener('click', () => { declined.add(h.found.toLowerCase()); showHints(); });
+    row.append(yes, no);
+    ui.hints.append(row);
+  }
+}
+function replaceWord({ found, name }) {
+  const esc = found.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?<![\\p{L}])${esc}(?![\\p{L}])(\\(\\?\\))?`, 'giu');
+  ui.transcript.value = ui.transcript.value.replace(re, () => name);
+  textChanged();
+}
 
 ui.copyBtn.addEventListener('click', async () => {
   const text = ui.transcript.value;
@@ -522,7 +577,8 @@ function wipeAll(message) {
   ui.transcript.value = '';
   ui.timer.textContent = '00:00';
   ui.wipeBtn.textContent = 'Radera allt';
-  updateWordCount();
+  declined.clear();
+  textChanged();
   copied = false;
   needBreak = false;
   note = message; noteErr = false;
@@ -558,6 +614,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+// Fråga innan sidan laddas om av misstag medan det finns text eller en inspelning.
+window.addEventListener('beforeunload', (e) => {
+  if (recording || pendingChunks > 0 || ui.transcript.value.trim()) e.preventDefault();
+});
+
 window.addEventListener('pagehide', () => {
   // Nollställ allt när sidan lämnas.
   wipeAll('');
@@ -574,14 +635,22 @@ async function modelUrls() {
   return (await (await caches.open('transformers-cache')).keys()).map((r) => r.url);
 }
 
-// Välj den mindre filen om telefonen klarar den, men ladda inte ner på nytt om den större redan finns.
-async function decoderFor(size) {
-  if (!gpu.f16) return 'q4';
+// Välj de minsta filerna som telefonen klarar, men ladda inte ner på nytt om större redan finns.
+async function filesFor(size, device) {
+  if (device === 'wasm') return { encoder: 'q8', decoder: 'q8' };
+  if (!gpu.f16) return { encoder: 'q4', decoder: 'q4' };
   try {
-    if ((await modelUrls()).some((u) => u.includes(`kb-whisper-${size}`) && u.endsWith('decoder_model_merged_q4.onnx'))) return 'q4';
+    const urls = (await modelUrls()).filter((u) => u.includes(`kb-whisper-${size}-`));
+    const has = (f) => urls.some((u) => u.endsWith(f) || u.endsWith(f + '?klar'));
+    if (!has('merged_q4f16.onnx') && has('merged_q4.onnx')) return { encoder: has('/encoder_model.onnx') ? 'fp32' : 'q4', decoder: 'q4' };
   } catch {}
-  return 'q4f16';
+  return { encoder: 'q4', decoder: 'q4f16' };
 }
+
+function showSize() {
+  ui.sizeInfo.textContent = `Laddar ner ${SIZE_MB[ui.modelSelect.value]} MB, en enda gång. Använd wifi.`;
+}
+ui.modelSelect.addEventListener('change', showSize);
 
 // Lappen "laddar" gör att en modell som är för stor för telefonen inte startas om och om igen.
 // Den innehåller bara modellens namn och tas bort när modellen är igång.
@@ -606,18 +675,29 @@ async function prepareModel() {
   if (!gpu.ok) {
     ui.modelSelect.value = 'base';
     for (const o of ui.modelSelect.options) o.disabled = o.value !== 'base';
-    setStatus(ui.loadStatus, 'Den här telefonen saknar grafikstöd för modellen (kommer med iOS 26). Därför går bara Snabb, och texten kommer med fördröjning.');
+    SIZE_MB.base = 185;
+    setStatus(ui.loadStatus, 'Den här telefonen är långsam på att göra text. Uppdatera till iOS 26 om det går, då blir det mycket snabbare och bättre.');
   }
+  showSize();
   try {
     const urls = await modelUrls();
-    const have = Object.keys(NAMES).filter((n) => urls.some((u) => u.includes(`kb-whisper-${n}`) && u.includes('decoder_model_merged')));
-    if (have.length !== 1 || (!gpu.ok && have[0] !== 'base')) return;
-    ui.modelSelect.value = have[0];
+    const have = Object.keys(NAMES).filter((n) => urls.some((u) => u.includes(`kb-whisper-${n}-`) && /decoder_model_merged[^?]*\.onnx(\?klar)?$/.test(u)));
     if (urls.includes(MARK)) {
+      // Sidan dog medan modellen startade, nästan alltid för att minnet tog slut.
+      const cache = await caches.open('transformers-cache');
+      const size = await (await cache.match(MARK)).text();
       await loadMarker(false);
-      setStatus(ui.loadStatus, `${NAMES[have[0]]} blev inte klar förra gången. Tryck Ladda modell för att försöka igen, eller välj en mindre modell.`, true);
+      const next = SMALLER[size];
+      if (gpu.ok && next) ui.modelSelect.value = next;
+      showSize();
+      setStatus(ui.loadStatus, next
+        ? `Telefonens minne räckte inte till ${NAMES[size]}. ${NAMES[next]} är vald i stället, tryck Kom igång. Stäng gärna andra flikar och appar först.`
+        : 'Telefonens minne räckte inte till. Stäng andra flikar och appar, starta om telefonen och tryck Kom igång igen.', true);
       return;
     }
+    if (have.length !== 1 || (!gpu.ok && have[0] !== 'base')) return;
+    ui.modelSelect.value = have[0];
+    showSize();
     ui.loadBtn.click();
   } catch { /* cachen är inte tillgänglig, användaren laddar manuellt */ }
 }

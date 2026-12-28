@@ -4,7 +4,9 @@ import { AutoProcessor, WhisperForConditionalGeneration, LogitsProcessor, Logits
 
 env.allowLocalModels = false;
 env.allowRemoteModels = true;
-env.useBrowserCache = true; // gäller bara modellfilerna
+env.useBrowserCache = false;
+env.useCustomCache = true;   // gäller bara modellfilerna, se store nedan
+env.useWasmCache = false;
 
 const MODELS = {
   base: 'onnx-community/kb-whisper-base-ONNX',
@@ -31,31 +33,98 @@ let processor = null, model = null, initTokens = null;
 let busy = false;
 const queue = [];
 
-// small/medium: bara avkodaren finns i en halvprecisionsversion som startar (kodarens fil är trasig).
-function dtypeFor(size, device, decoder) {
-  if (device === 'wasm') return { encoder_model: 'q8', decoder_model_merged: 'q8' };
-  if (size === 'base') return { encoder_model: 'fp32', decoder_model_merged: 'q4' };
-  return { encoder_model: 'q4', decoder_model_merged: decoder };
+const SUFFIX = { fp32: '', q8: '_quantized', q4: '_q4', q4f16: '_q4f16' };
+const url = (size, file) => `https://huggingface.co/${MODELS[size]}/resolve/main/${file}`;
+const PART = 8 * 1024 * 1024;
+
+// Modellfilerna hämtas och sparas i delar om 8 MB. Då ligger aldrig hela filen i minnet under
+// nedladdningen, och ett avbrott fortsätter där det slutade. Posten "?klar" läggs till sist.
+const store = {
+  async match(key) {
+    const cache = await caches.open('transformers-cache');
+    const whole = await cache.match(key);
+    if (whole) return whole;
+    const done = await cache.match(`${key}?klar`);
+    if (!done) return undefined;
+    const total = Number(await done.text());
+    let i = 0;
+    const body = new ReadableStream({
+      async pull(c) {
+        if (i * PART >= total) { c.close(); return; }
+        const part = await cache.match(`${key}?del=${i++}`);
+        if (!part) { c.error(new Error('part missing')); return; }
+        c.enqueue(new Uint8Array(await part.arrayBuffer()));
+      },
+    }, { highWaterMark: 0 });
+    return new Response(body, { headers: { 'content-length': String(total) } });
+  },
+  async put(key, response) {
+    if (String(key).includes('.onnx')) return;
+    await (await caches.open('transformers-cache')).put(key, response);
+  },
+};
+env.customCache = store;
+
+async function getPart(key, i) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(key, { headers: { Range: `bytes=${i * PART}-${(i + 1) * PART - 1}` }, cache: 'no-store' });
+      if (r.status !== 206) throw new Error(`fetch ${r.status}`);
+      const total = Number((r.headers.get('content-range') || '').split('/')[1]);
+      const data = await r.arrayBuffer();
+      if (!total || data.byteLength !== Math.min(PART, total - i * PART)) throw new Error('fetch incomplete');
+      return { data, total };
+    } catch (err) {
+      if (attempt >= 4) throw new Error('fetch: ' + (err && err.message));
+      await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+    }
+  }
 }
 
-function makeProgress() {
-  const files = new Map();
-  return (p) => {
-    if (p.status === 'progress' && p.total) {
-      files.set(p.file, { loaded: p.loaded, total: p.total });
-    } else if (p.status === 'done' && files.has(p.file)) {
-      const f = files.get(p.file);
-      f.loaded = f.total;
+async function download(keys) {
+  const cache = await caches.open('transformers-cache');
+  const jobs = [];
+  for (const key of keys) {
+    if (await cache.match(key) || await cache.match(`${key}?klar`)) continue;
+    const have = new Set((await cache.keys()).map((r) => r.url).filter((u) => u.startsWith(`${key}?del=`)).map((u) => Number(u.split('=')[1])));
+    let total = have.has(0) ? Number((await cache.match(`${key}?del=0`)).headers.get('x-total')) : 0;
+    if (!total) {
+      const first = await getPart(key, 0);
+      total = first.total;
+      await save(cache, key, 0, first.data, total);
+      have.clear(); have.add(0);
     }
-    let loaded = 0, total = 0;
-    for (const f of files.values()) { loaded += f.loaded; total += f.total; }
-    if (total > 0) self.postMessage({ type: 'progress', loaded, total });
-  };
+    jobs.push({ key, total, have });
+  }
+  if (!jobs.length) return;
+  const all = jobs.reduce((n, j) => n + j.total, 0);
+  const size = (j, i) => Math.min(PART, j.total - i * PART);
+  let loaded = jobs.reduce((n, j) => n + [...j.have].reduce((m, i) => m + size(j, i), 0), 0);
+  const report = () => self.postMessage({ type: 'progress', loaded, total: all });
+  report();
+  for (const j of jobs) {
+    const count = Math.ceil(j.total / PART);
+    for (let i = 0; i < count; i++) {
+      if (j.have.has(i)) continue;
+      const { data, total } = await getPart(j.key, i);
+      if (total !== j.total) { await forget(cache, j.key); throw new Error('fetch: file changed'); }
+      await save(cache, j.key, i, data, total);
+      loaded += data.byteLength;
+      report();
+    }
+    await cache.put(`${j.key}?klar`, new Response(String(j.total)));
+  }
+}
+const save = (cache, key, i, data, total) => cache.put(`${key}?del=${i}`, new Response(data, { headers: { 'x-total': String(total) } }));
+async function forget(cache, key) {
+  for (const r of await cache.keys()) if (r.url.startsWith(key)) await cache.delete(r);
 }
 
 // Ett misslyckat försök låser biblioteket, så varje försök görs i en ny worker (sköts av app.js).
-async function load({ size, device, decoder }) {
+async function load({ size, device, encoder, decoder }) {
   try {
+    const dtype = { encoder_model: encoder, decoder_model_merged: decoder };
+    await download(Object.entries(dtype).map(([name, d]) => url(size, `onnx/${name}${SUFFIX[d]}.onnx`)));
     const base = new URL('./vendor/', import.meta.url).href;
     const suffix = device === 'webgpu' ? '.asyncify' : '';
     env.backends.onnx.wasm.wasmPaths = {
@@ -63,11 +132,12 @@ async function load({ size, device, decoder }) {
       wasm: `${base}ort-wasm-simd-threaded${suffix}.wasm`,
     };
     self.postMessage({ type: 'status', text: 'Startar modellen...' });
-    const progress_callback = makeProgress();
-    [processor, model] = await Promise.all([
-      AutoProcessor.from_pretrained(MODELS[size], { progress_callback }),
-      WhisperForConditionalGeneration.from_pretrained(MODELS[size], { device, dtype: dtypeFor(size, device, decoder), progress_callback }),
-    ]);
+    processor = await AutoProcessor.from_pretrained(MODELS[size]);
+    // Utan ConstantFolding slipper motorn packa upp vikterna i minnet. Uppmätt för Noggrann:
+    // 69 MB i stället för 648 MB, med identisk text.
+    const session_options = device === 'webgpu'
+      ? { extra: { optimization: { disable_specified_optimizers: 'ConstantFolding' } } } : {};
+    model = await WhisperForConditionalGeneration.from_pretrained(MODELS[size], { device, dtype, session_options });
     const enc = (t) => processor.tokenizer.encode(t, { add_special_tokens: false });
     initTokens = ['<|startofprev|>', PROMPT, '<|startoftranscript|>', '<|sv|>', '<|transcribe|>', '<|notimestamps|>'].flatMap(enc);
     // Uppvärmning med en full bit, så att minnesbrist visar sig nu och inte under ett besök.
