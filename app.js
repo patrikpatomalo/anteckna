@@ -654,7 +654,8 @@ ui.modelSelect.addEventListener('change', showSize);
 
 // Lappen "laddar" gör att en modell som är för stor för telefonen inte startas om och om igen.
 // Den innehåller bara modellens namn och tas bort när modellen är igång.
-const MARK = new URL('./_laddar', location.href).href;
+const OLD_MARK = new URL('./_laddar', location.href).href; // från versionen som krävde mycket mer minne
+const MARK = new URL('./_startar', location.href).href;
 async function loadMarker(on, size) {
   try {
     if (!(await caches.has('transformers-cache'))) return;
@@ -681,6 +682,7 @@ async function prepareModel() {
   showSize();
   try {
     const urls = await modelUrls();
+    if (urls.includes(OLD_MARK)) await (await caches.open('transformers-cache')).delete(OLD_MARK);
     const have = Object.keys(NAMES).filter((n) => urls.some((u) => u.includes(`kb-whisper-${n}-`) && /decoder_model_merged[^?]*\.onnx(\?klar)?$/.test(u)));
     if (urls.includes(MARK)) {
       // Sidan dog medan modellen startade, nästan alltid för att minnet tog slut.
@@ -691,8 +693,8 @@ async function prepareModel() {
       if (gpu.ok && next) ui.modelSelect.value = next;
       showSize();
       setStatus(ui.loadStatus, next
-        ? `Telefonens minne räckte inte till ${NAMES[size]}. ${NAMES[next]} är vald i stället, tryck Kom igång. Stäng gärna andra flikar och appar först.`
-        : 'Telefonens minne räckte inte till. Stäng andra flikar och appar, starta om telefonen och tryck Kom igång igen.', true);
+        ? `${NAMES[size]} startade inte klart. Troligen räckte telefonens arbetsminne (RAM) inte till. Det har inget med lagringsutrymme eller iCloud att göra. Stäng andra flikar och appar och tryck Kom igång. ${NAMES[next]} är vald i stället.`
+        : 'Modellen startade inte klart. Troligen räckte telefonens arbetsminne (RAM) inte till, det har inget med lagringsutrymme att göra. Stäng andra flikar och appar, starta om telefonen och tryck Kom igång igen.', true);
       return;
     }
     if (have.length !== 1 || (!gpu.ok && have[0] !== 'base')) return;
